@@ -1,5 +1,8 @@
 const CinnamonDesktop = imports.gi.CinnamonDesktop;
+const Clutter = imports.gi.Clutter;
 const GLib = imports.gi.GLib;
+const Graphene = imports.gi.Graphene;
+const Meta = imports.gi.Meta;
 const Pango = imports.gi.Pango;
 const St = imports.gi.St;
 const Desklet = imports.ui.desklet;
@@ -16,6 +19,31 @@ const MEASURE = 100;        // 量文字寬高時用的字體大小
 const WEEKDAYS = "一二三四五六日";
 const WIDEST = ["2000", "12", "30", "3", "22", "00", "00"];     // 位數最多的時刻，用來決定字體大小
 
+// 放大頁
+const MOVE = 450;           // 元件移動的動畫長度（毫秒），和其他組件一樣
+const STAGGER = 220;        // 依序出現的元件，最後一個比第一個晚多久（毫秒）
+const DETAIL_WIDTH = 620;
+const INK = "#efefef";
+const INK_2 = "#9c9c9c";
+const LINE = "#383838";
+const ACCENT = "#338ced";
+const CELL = 34;            // 月曆一格
+const BAR_HEIGHT = 6;
+// 世界時間：[名稱, 時區]
+const WORLD = [["東京", "Asia/Tokyo"], ["倫敦", "Europe/London"], ["紐約", "America/New_York"], ["洛杉磯", "America/Los_Angeles"]];
+// 二十四節氣：[名稱, 月份, 21 世紀的 C 值]。日期 = floor(Y × 0.2422 + C) − floor(L / 4)，
+// Y 是年份後兩位；1、2 月的節氣 L = Y − 1，其他 L = Y。誤差最多一天
+const TERMS = [["小寒", 1, 5.4055], ["大寒", 1, 20.12], ["立春", 2, 3.87], ["雨水", 2, 18.73],
+    ["驚蟄", 3, 5.63], ["春分", 3, 20.646], ["清明", 4, 4.81], ["穀雨", 4, 20.1],
+    ["立夏", 5, 5.52], ["小滿", 5, 21.04], ["芒種", 6, 5.678], ["夏至", 6, 21.37],
+    ["小暑", 7, 7.108], ["大暑", 7, 22.83], ["立秋", 8, 7.5], ["處暑", 8, 23.13],
+    ["白露", 9, 7.646], ["秋分", 9, 23.042], ["寒露", 10, 8.318], ["霜降", 10, 23.438],
+    ["立冬", 11, 7.438], ["小雪", 11, 22.36], ["大雪", 12, 7.18], ["冬至", 12, 21.94]];
+const ZODIAC = { 子: "鼠", 丑: "牛", 寅: "虎", 卯: "兔", 辰: "龍", 巳: "蛇", 午: "馬", 未: "羊", 申: "猴", 酉: "雞", 戌: "狗", 亥: "豬" };
+const LUNAR_DAYS = ["初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十"];
+
 class DeskClock extends Desklet.Desklet {
     constructor(metadata, deskletId) {
         super(metadata, deskletId);
@@ -26,13 +54,30 @@ class DeskClock extends Desklet.Desklet {
             this.settings.bind(key, prop, () => this._apply());
 
         this.setHeader("桌面時鐘");
-        this._time = new St.Label();
-        this._date = new St.Label();
+        this._time = this._tag(new St.Label(), "text", "time");
+        this._date = this._tag(new St.Label(), "text", "date");
         const column = new St.BoxLayout({ vertical: true });
         for (const label of [this._time, this._date])
             column.add(label, { x_fill: false, x_align: St.Align.MIDDLE });
         this._box = new St.Bin({ child: column, x_align: St.Align.MIDDLE, y_align: St.Align.MIDDLE });
-        this.setContent(this._box);
+        // 小卡片。St.Bin 的 x_align 是對齊內容用的，蓋掉了 Clutter 的同名屬性，所以外面再包一層
+        this._card = new St.BoxLayout();
+        this._card.add_actor(this._box);
+
+        // 和其他組件一樣分三層：底色、小卡片、放大頁。點一下放大，再點一下縮回
+        this._expanded = false;
+        this._moving = null;
+        this._home = null;
+        this._backdrop = new St.Widget({ visible: false });
+        this._smallBg = new St.Widget();       // 小卡片的背景另外一層，動畫時才能單獨淡出淡入
+        this._detail = new St.BoxLayout({ vertical: true, visible: false });
+        this._stack = new St.Widget({ layout_manager: new Clutter.BinLayout() });
+        for (const layer of [this._backdrop, this._smallBg, this._card, this._detail]) {
+            layer.x_align = layer.y_align = Clutter.ActorAlign.START;
+            layer.x_expand = layer.y_expand = true;      // BinLayout 要有 expand 才照對齊方式放，不然會置中
+            this._stack.add_actor(layer);
+        }
+        this.setContent(this._stack);
         this._menu.addSettingsAction("日期與時間設定", "calendar");
 
         // 系統的時鐘會處理睡眠喚醒、改時間和換時區
@@ -53,13 +98,14 @@ class DeskClock extends Desklet.Desklet {
     _apply() {
         if (!this._box.get_stage()) return;     // 還沒放上桌面，量不到文字大小
         const [width, height] = [this.clockWidth, this.clockHeight].map(n => Math.ceil(n / GRID) * GRID);
-        this._box.style = `border-radius: 12px; border: 1px solid ${this.opacity > 0 ? BORDER : "transparent"};` +
+        this._smallBg.set_size(width, height);
+        this._smallBg.style = `border-radius: 12px; border: 1px solid ${this.opacity > 0 ? BORDER : "transparent"};` +
             `background-color: rgba(25, 25, 25, ${this.opacity});`;
         this._box.set_size(width, height);
         this._date.visible = this.dateStyle !== "none";
         this._fit(width - 2 * PADDING, height - 2 * PADDING);
-        // 這個格式只決定多久更新一次
-        this._clock.set_format_string(this.showSeconds ? "%F %H:%M:%S" : "%F %H:%M");
+        // 這個格式只決定多久更新一次；放大時要顯示秒數
+        this._clock.set_format_string(this.showSeconds || this._expanded ? "%F %H:%M:%S" : "%F %H:%M");
         this._update();
     }
 
@@ -95,6 +141,10 @@ class DeskClock extends Desklet.Desklet {
     _show(now) {
         this._time.clutter_text.set_markup(this._timeMarkup(now));
         this._date.set_text(this._dateText(now));
+        if (this._expanded && !this._moving) {
+            if (this._detailDay !== now.slice(0, 3).join("-")) this._buildDetail();
+            else this._fillDetail();
+        }
     }
 
     _timeMarkup([, , , , hour, minute, second]) {
@@ -122,7 +172,349 @@ class DeskClock extends Desklet.Desklet {
         return rgb ? "#" + rgb.slice(1).map(n => Number(n).toString(16).padStart(2, "0")).join("") : color;
     }
 
+    // ---- 放大頁 ----
+
+    on_desklet_clicked(event) {
+        if (event.get_button() !== 1 || this._moving) return;
+        if (this._expanded) this._collapse();
+        else this._expand();
+    }
+
+    _label(text, size, color = INK, extra = "") {
+        return new St.Label({ text, style: `font-size: ${size}px; color: ${color}; ${extra}` });
+    }
+
+    _buildDetail() {
+        this._detail.destroy_all_children();
+        const now = GLib.DateTime.new_now_local();
+        this._detailDay = now.format("%Y-%m-%d");
+        this._detail.style = `width: ${DETAIL_WIDTH - 2 * (PADDING * 2 + 1)}px; padding: ${PADDING * 2}px; border: 1px solid transparent; spacing: 18px;`;
+
+        // 上面：大時間，旁邊是日期、農曆、週數
+        const top = new St.BoxLayout({ style: "spacing: 24px;" });
+        this._bigTime = this._tag(new St.Label({ y_align: Clutter.ActorAlign.CENTER, style: `font-size: 64px; color: ${this.timeColor};` }), "text", "time");
+        top.add_actor(this._bigTime);
+        const facts = new St.BoxLayout({ vertical: true, y_align: Clutter.ActorAlign.CENTER, style: "spacing: 4px;" });
+        this._bigDate = this._tag(this._label(" ", 17, INK, "font-weight: bold;"), "text", "date");
+        facts.add_actor(this._bigDate);
+        facts.add_actor(this._label(this._lunar(now), 13, INK_2));
+        facts.add_actor(this._label(this._yearFacts(now), 13, INK_2));
+        facts.add_actor(this._label(this._nextTerm(now), 13, INK_2));
+        top.add_actor(facts);
+        this._detail.add_actor(top);
+
+        const body = new St.BoxLayout({ style: "spacing: 32px;" });
+        body.add_actor(this._calendar(now));
+
+        // 右邊：時間過了多少、世界時間
+        const side = new St.BoxLayout({ vertical: true, x_expand: true, style: "spacing: 6px;" });
+        side.add_actor(this._label("過了多少", 12, INK_2));
+        this._progress = ["今天", "這週", "這個月", "今年"].map(name => {
+            const row = new St.BoxLayout({ vertical: true, style: "spacing: 3px; padding-bottom: 4px;" });
+            const head = new St.BoxLayout();
+            head.add_actor(this._label(name, 13, INK, ""));
+            const value = this._label(" ", 13, INK_2, "min-width: 64px; text-align: right;");     // 不給最小寬度會被擠到看不見
+            head.add(value, { expand: true, x_fill: false, x_align: St.Align.END });
+            row.add_actor(head);
+            const track = new St.Widget({ style: `height: ${BAR_HEIGHT}px; border-radius: ${BAR_HEIGHT / 2}px; background-color: ${LINE};`, layout_manager: new Clutter.BinLayout() });
+            const fill = new St.Widget({ x_expand: true, x_align: Clutter.ActorAlign.START, style: `height: ${BAR_HEIGHT}px; border-radius: ${BAR_HEIGHT / 2}px; background-color: ${ACCENT};` });
+            track.add_actor(fill);
+            row.add_actor(this._tag(track, "box", null));
+            side.add_actor(row);
+            return { value, fill, track };
+        });
+        side.add_actor(this._label("世界時間", 12, INK_2, "padding-top: 8px;"));
+        this._world = WORLD.map(([name, zone]) => {
+            const row = new St.BoxLayout();
+            row.add_actor(this._label(name, 13));
+            const value = this._label(" ", 13);
+            row.add(value, { expand: true, x_fill: false, x_align: St.Align.END });
+            side.add_actor(row);
+            return { zone: GLib.TimeZone.new_identifier(zone) || GLib.TimeZone.new_utc(), value };
+        });
+        body.add_actor(side);
+        this._detail.add_actor(body);
+        this._fillDetail();
+    }
+
+    // 每秒更新的部分
+    _fillDetail() {
+        const now = GLib.DateTime.new_now_local();
+        const parts = now.format("%Y %m %d %u %H %M %S").split(" ");
+        const seconds = this.showSeconds;
+        this.showSeconds = true;        // 放大頁一律顯示秒數，只是借用格式
+        this._bigTime.clutter_text.set_markup(this._timeMarkup(parts));
+        this.showSeconds = seconds;
+        const style = this.dateStyle;
+        this.dateStyle = "long";
+        this._bigDate.set_text(this._dateText(parts));
+        this.dateStyle = style;
+
+        const day = now.get_hour() * 3600 + now.get_minute() * 60 + now.get_second();
+        const daysInMonth = GLib.Date.get_days_in_month(now.get_month(), now.get_year());
+        const daysInYear = GLib.Date.is_leap_year(now.get_year()) ? 366 : 365;
+        const ratios = [day / 86400, (now.get_day_of_week() - 1 + day / 86400) / 7,
+            (now.get_day_of_month() - 1 + day / 86400) / daysInMonth, (now.get_day_of_year() - 1 + day / 86400) / daysInYear];
+        this._progress.forEach((bar, i) => {
+            bar.value.text = `${(ratios[i] * 100).toFixed(i === 0 ? 1 : i === 3 ? 2 : 1)}%`;
+            bar.fill.width = Math.round(bar.track.width * ratios[i]);
+        });
+        const today = now.format("%Y%m%d");
+        for (const row of this._world) {
+            const there = now.to_timezone(row.zone), date = there.format("%Y%m%d");
+            const note = date > today ? "明天 " : date < today ? "昨天 " : "";
+            row.value.text = note + there.format(this.use24h ? "%H:%M" : "%p %I:%M").replace("AM", "上午").replace("PM", "下午");
+        }
+    }
+
+    _calendar(now) {
+        const box = new St.BoxLayout({ vertical: true, style: "spacing: 2px;" });
+        box.add_actor(this._label(now.format("%Y年%-m月"), 13, INK_2, "padding-bottom: 4px;"));
+        const cell = (text, color, extra = "") => new St.Label({
+            text, x_align: Clutter.ActorAlign.CENTER,
+            style: `width: ${CELL}px; height: ${CELL - 8}px; font-size: 13px; color: ${color}; text-align: center; padding-top: 6px; border-radius: ${CELL / 2}px; ${extra}`,
+        });
+        const head = new St.BoxLayout();
+        for (const name of WEEKDAYS) head.add_actor(cell(name, INK_2));
+        box.add_actor(head);
+        const first = GLib.DateTime.new_local(now.get_year(), now.get_month(), 1, 0, 0, 0);
+        const days = GLib.Date.get_days_in_month(now.get_month(), now.get_year());
+        let row = null;
+        for (let i = 0, offset = first.get_day_of_week() - 1; i < offset + days; i++) {
+            if (i % 7 === 0) {
+                row = new St.BoxLayout();
+                box.add_actor(row);
+            }
+            const date = i - offset + 1;
+            if (date < 1) {
+                row.add_actor(cell("", INK));
+                continue;
+            }
+            const isToday = date === now.get_day_of_month(), weekend = i % 7 >= 5;
+            row.add_actor(cell(String(date), isToday ? "#ffffff" : weekend ? INK_2 : INK,
+                isToday ? `background-color: ${ACCENT}; font-weight: bold;` : ""));
+        }
+        return box;
+    }
+
+    // 農曆冬月十三 · 丙午馬年
+    _lunar(now) {
+        try {
+            const date = new Date(now.get_year(), now.get_month() - 1, now.get_day_of_month(), 12);
+            const parts = {};
+            for (const part of new Intl.DateTimeFormat("zh-TW-u-ca-chinese", { year: "numeric", month: "long", day: "numeric" }).formatToParts(date))
+                parts[part.type] = part.value;
+            const day = LUNAR_DAYS[Number(parts.day) - 1] || parts.day;
+            const animal = parts.yearName ? ZODIAC[parts.yearName.slice(-1)] || "" : "";
+            return `農曆${parts.month}${day}` + (parts.yearName ? ` · ${parts.yearName}${animal}年` : "");
+        } catch (e) {
+            return " ";
+        }
+    }
+
+    // 第 52 週 · 今年第 355 天，還有 10 天
+    _yearFacts(now) {
+        const days = GLib.Date.is_leap_year(now.get_year()) ? 366 : 365, day = now.get_day_of_year();
+        return `第 ${now.get_week_of_year()} 週 · 今年第 ${day} 天，還有 ${days - day} 天`;
+    }
+
+    // 下一個節氣：冬至 12月22日（明天）
+    _nextTerm(now) {
+        const today = GLib.DateTime.new_local(now.get_year(), now.get_month(), now.get_day_of_month(), 0, 0, 0);
+        for (const year of [now.get_year(), now.get_year() + 1]) {
+            const y = year % 100;
+            for (const [name, month, c] of TERMS) {
+                const day = Math.floor(y * 0.2422 + c) - Math.floor((month <= 2 ? y - 1 : y) / 4);
+                const date = GLib.DateTime.new_local(year, month, day, 0, 0, 0);
+                const diff = Math.round(date.difference(today) / 86400e6);
+                if (diff < 0) continue;
+                const when = diff === 0 ? "今天" : diff === 1 ? "明天" : `${diff} 天後`;
+                return diff === 0 ? `今天是${name}` : `下個節氣：${name} ${month}月${day}日（${when}）`;
+            }
+        }
+        return " ";
+    }
+
+    // ---- 展開和縮小，和其他組件同一套 ----
+
+    _workArea() {
+        const monitor = Main.layoutManager.findMonitorForActor(this.actor);
+        return global.workspace_manager.get_active_workspace().get_work_area_for_monitor(monitor.index);
+    }
+
+    _expand() {
+        const [smallW, smallH] = this._card.get_size();
+        this._expanded = true;
+        this._detail.show();        // 要先顯示，內容的大小才量得準
+        this._buildDetail();
+        this._apply();              // 換成每秒更新
+        const [, , largeW, largeH] = this._detail.get_preferred_size();
+        this._backdrop.style = `border-radius: 12px; border: 1px solid ${BORDER}; background-color: rgb(25, 25, 25);`;
+        this._backdrop.set_size(largeW, largeH);
+        this._zoom = largeW / smallW;
+        this._short = smallH * this._zoom / largeH;     // 放大頁比小卡片的比例高，底色的高度從小卡片的開始長
+        // 放大後超出螢幕的話先移進來，縮回時再放回原位
+        const area = this._workArea(), from = [this.actor.x, this.actor.y];
+        const to = [Math.max(area.x, Math.min(from[0], area.x + area.width - Math.round(largeW))),
+            Math.max(area.y, Math.min(from[1], area.y + area.height - Math.round(largeH)))];
+        this._home = to[0] !== from[0] || to[1] !== from[1] ? { from, to } : null;
+        this.actor.set_position(...to);
+        this.actor.get_parent().set_child_above_sibling(this.actor, null);
+        const scale = 1 / this._zoom;
+        this._animate(this._card, this._detail, [scale, from[0] - to[0], from[1] - to[1]], [1, 0, 0], () => {
+            this._card.hide();
+            this._smallBg.hide();
+            this._fillDetail();     // 進度條要等排好版才知道長度
+        });
+    }
+
+    _collapse() {
+        this._card.show();
+        const home = this._home && this.actor.x === this._home.to[0] && this.actor.y === this._home.to[1] ? this._home.from : [this.actor.x, this.actor.y];
+        const scale = 1 / this._zoom;
+        this._animate(this._detail, this._card, [1, 0, 0], [scale, home[0] - this.actor.x, home[1] - this.actor.y], () => {
+            this._expanded = false;
+            this._detail.hide();
+            this._detail.destroy_all_children();
+            this._backdrop.hide();
+            this.actor.set_position(...home);
+            this._home = null;
+            this._apply();          // 不用再每秒更新
+        });
+    }
+
+    // from 和 to 是整張卡片的 [縮放, 水平位移, 垂直位移]，相對於放大後的大小和位置
+    _animate(oldPage, newPage, from, to, done) {
+        const actor = this.actor, opening = newPage === this._detail;
+        // 小卡片跟著放大，這樣一開始和縮回的最後都和原本的畫面完全重疊
+        this._card.set_scale(this._zoom, this._zoom);
+        this._moving = new Clutter.Timeline({ duration: Main.animations_enabled ? MOVE + STAGGER + 20 : 1 });
+        // 小卡片可以半透明，放大後不行，所以墊一層會淡入淡出的底色
+        this._backdrop.show();
+        this._backdrop.set({ opacity: opening ? 0 : 255, scale_y: opening ? this._short : 1 });
+        this._ease(this._backdrop, { opacity: opening ? 255 : 0, scale_y: opening ? 1 : this._short });
+        // 小卡片自己的背景也一起淡出淡入
+        this._smallBg.show();
+        this._smallBg.set_scale(this._zoom, this._zoom);
+        this._smallBg.opacity = opening ? 255 : 0;
+        this._ease(this._smallBg, { opacity: opening ? 0 : 255 }, opening ? 0 : MOVE / 2, MOVE / 2);
+        this._move(oldPage, newPage);
+        const card = ([scale, x, y]) => ({ scale_x: scale, scale_y: scale, translation_x: x, translation_y: y });
+        actor.remove_all_transitions();
+        actor.set(card(from));
+        this._ease(actor, card(to));
+        this._moving.connect("completed", () => {
+            this._stopMotion();
+            this._card.set_scale(1, 1);
+            this._smallBg.set_scale(1, 1);
+            this._smallBg.remove_all_transitions();
+            this._smallBg.opacity = 255;
+            this._backdrop.remove_all_transitions();
+            this._backdrop.set({ scale_y: 1, opacity: 255 });
+            actor.remove_all_transitions();
+            actor.set(card([1, 0, 0]));
+            done();
+            Main.layoutManager.updateChrome();      // 可點擊的範圍要跟著更新
+        });
+        // 和 Cinnamon 內建的動畫一樣，播放期間請它持續更新畫面
+        Meta.disable_unredirect_for_display(global.display);
+        global.begin_work();
+        this._moving.start();
+    }
+
+    _stopMotion() {
+        if (!this._moving) return;
+        this._moving.stop();
+        this._moving = null;
+        Meta.enable_unredirect_for_display(global.display);
+        global.end_work();
+    }
+
+    _ease(actor, props, delay = 0, duration = MOVE, mode = Clutter.AnimationMode.EASE_IN_OUT_CUBIC) {
+        actor.save_easing_state();
+        actor.set_easing_duration(Main.animations_enabled ? duration : 0);
+        actor.set_easing_delay(delay);
+        actor.set_easing_mode(mode);
+        actor.set(props);
+        actor.restore_easing_state();
+    }
+
+    // 標記兩頁之間相對應的元件：key 相同的會從舊位置移到新位置，沒有 key 的淡入淡出。
+    // kind：text 文字、box 方塊
+    _tag(actor, kind, key) {
+        actor._motion = { kind, key };
+        return actor;
+    }
+
+    // 頁面上所有會動的元件，和它們現在的位置（以 _stack 為準）
+    _parts(page) {
+        const parts = [];
+        const walk = actor => {
+            if (!actor.visible) return;
+            const isText = actor instanceof St.Label;
+            if (!actor._motion && !isText) {
+                actor.get_children().forEach(walk);
+                return;
+            }
+            const { kind, key } = actor._motion || { kind: "text", key: null };
+            const { x1, y1, x2, y2 } = actor.get_allocation_box(), width = x2 - x1, height = y2 - y1;
+            if (!width || !height) return;
+            const corner = (x, y) => actor.apply_relative_transform_to_point(this._stack, new Graphene.Point3D({ x, y, z: 0 }));
+            const a = corner(0, 0), b = corner(width, height);
+            const part = { actor, kind, key, width, height, x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+            if (kind === "text") part.font = actor.get_theme_node().get_font().get_size() * part.h / height;
+            parts.push(part);
+        };
+        walk(page);
+        return parts;
+    }
+
+    // 讓新頁的元件從舊頁相對應的位置出發，其他的由上往下依序淡入
+    _move(oldPage, newPage) {
+        this._stack.get_allocation_box();       // 先排好版才有位置
+        const before = this._parts(oldPage), after = this._parts(newPage);
+        const byKey = {}, matched = new Set();
+        for (const part of before) if (part.key) byKey[part.key] = part;
+        const bottom = Math.max(1, ...after.map(part => part.y + part.h));
+        const rest = { translation_x: 0, translation_y: 0, scale_x: 1, scale_y: 1 };
+
+        for (const part of after) {
+            const { actor, kind } = part, unit = part.h / part.height;      // 小卡片本身有放大，位移要換算
+            const from = byKey[part.key], wave = STAGGER * Math.min(1, Math.max(0, part.y) / bottom);
+            actor.remove_all_transitions();
+            if (from) {
+                matched.add(from);
+                actor.opacity = 255;
+                if (kind === "text") {
+                    // 文字以字級算比例，以左邊和垂直中心對齊
+                    const scale = from.font / part.font;
+                    actor.set({
+                        scale_x: scale, scale_y: scale,
+                        translation_x: (from.x - part.x) / unit,
+                        translation_y: (from.y + from.h / 2 - part.y - part.h * scale / 2) / unit,
+                    });
+                } else {
+                    actor.set({
+                        scale_x: from.w / part.w, scale_y: from.h / part.h,
+                        translation_x: (from.x - part.x) / unit, translation_y: (from.y - part.y) / unit,
+                    });
+                }
+                this._ease(actor, rest);
+            } else {
+                actor.set({ ...rest, translation_y: 30 / unit, opacity: 0 });
+                this._ease(actor, { ...rest, opacity: 255 }, wave, MOVE, Clutter.AnimationMode.EASE_OUT_CUBIC);
+            }
+        }
+        for (const part of before) {
+            part.actor.remove_all_transitions();
+            if (matched.has(part)) part.actor.opacity = 0;
+            else this._ease(part.actor, { opacity: 0 }, 0, MOVE / 2);
+        }
+    }
+
     on_desklet_removed() {
+        this._stopMotion();
+        if (this._home) this.actor.set_position(...this._home.from);
         if (this._clockId) this._clock.disconnect(this._clockId);
         this._clockId = 0;
         // 重新載入時，新組件會比這裡先登記好設定；finalize 會把它一起刪掉，所以要放回去
