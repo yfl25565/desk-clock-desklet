@@ -39,6 +39,23 @@ const TERMS = [["小寒", 1, 5.4055], ["大寒", 1, 20.12], ["立春", 2, 3.87],
     ["小暑", 7, 7.108], ["大暑", 7, 22.83], ["立秋", 8, 7.5], ["處暑", 8, 23.13],
     ["白露", 9, 7.646], ["秋分", 9, 23.042], ["寒露", 10, 8.318], ["霜降", 10, 23.438],
     ["立冬", 11, 7.438], ["小雪", 11, 22.36], ["大雪", 12, 7.18], ["冬至", 12, 21.94]];
+const HOLIDAY = "#e5534b";  // 國定假日的字
+const FESTIVAL = "#e0a84d"; // 其他節日的字
+// 國曆節日："月-日": [名稱, 是否放假]。2025 年起教師節、光復節、行憲紀念日也放假
+const SOLAR_DAYS = {
+    "1-1": ["元旦", true], "2-14": ["情人節", false], "2-28": ["和平", true], "4-4": ["兒童節", true],
+    "5-1": ["勞動節", true], "8-8": ["父親節", false], "9-28": ["教師節", true], "10-10": ["國慶", true],
+    "10-25": ["光復", true], "12-25": ["聖誕", true],
+};
+// 農曆節日："月-日"（月份是 1–12）: [名稱, 是否放假]
+const LUNAR_FESTIVALS = {
+    "1-1": ["春節", true], "1-2": ["初二", true], "1-3": ["初三", true], "1-15": ["元宵", false],
+    "5-5": ["端午", true], "7-7": ["七夕", false], "7-15": ["中元", false], "8-15": ["中秋", true], "9-9": ["重陽", false],
+};
+// 春節（正月初一）的國曆日期。系統內建的農曆在月初剛好跨午夜時會差一天（例如 2027 年），春節前後用這張表
+const NEW_YEAR = { 2024: [2, 10], 2025: [1, 29], 2026: [2, 17], 2027: [2, 6], 2028: [1, 26], 2029: [2, 13],
+    2030: [2, 3], 2031: [1, 23], 2032: [2, 11], 2033: [1, 31], 2034: [2, 19], 2035: [2, 8] };
+const LUNAR_MONTHS = ["正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "臘月"];
 const ZODIAC = { 子: "鼠", 丑: "牛", 寅: "虎", 卯: "兔", 辰: "龍", 巳: "蛇", 午: "馬", 未: "羊", 申: "猴", 酉: "雞", 戌: "狗", 亥: "豬" };
 const LUNAR_DAYS = ["初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
     "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
@@ -200,6 +217,7 @@ class DeskClock extends Desklet.Desklet {
         facts.add_actor(this._label(this._lunar(now), 13, INK_2));
         facts.add_actor(this._label(this._yearFacts(now), 13, INK_2));
         facts.add_actor(this._label(this._nextTerm(now), 13, INK_2));
+        facts.add_actor(this._label(this._nextFestival(now), 13, FESTIVAL));
         top.add_actor(facts);
         this._detail.add_actor(top);
 
@@ -274,6 +292,19 @@ class DeskClock extends Desklet.Desklet {
             text, x_align: Clutter.ActorAlign.CENTER,
             style: `width: ${CELL}px; height: ${CELL - 8}px; font-size: 13px; color: ${color}; text-align: center; padding-top: 6px; border-radius: ${CELL / 2}px; ${extra}`,
         });
+        // 日期下面一行小字標節日
+        const day = (date, color, festival, today) => {
+            const box = new St.BoxLayout({
+                vertical: true,
+                style: `width: ${CELL}px; height: ${CELL + 6}px; border-radius: 8px; padding-top: 4px;` + (today ? `background-color: ${ACCENT};` : ""),
+            });
+            box.add(new St.Label({ text: String(date), style: `font-size: 13px; color: ${color}; text-align: center;` + (today ? "font-weight: bold;" : "") }), { x_fill: true });
+            box.add(new St.Label({
+                text: festival ? festival[0] : "",
+                style: `font-size: 9px; text-align: center; color: ${today ? "#ffffff" : festival && festival[1] ? HOLIDAY : FESTIVAL};`,
+            }), { x_fill: true });
+            return box;
+        };
         const head = new St.BoxLayout();
         for (const name of WEEKDAYS) head.add_actor(cell(name, INK_2));
         box.add_actor(head);
@@ -291,10 +322,71 @@ class DeskClock extends Desklet.Desklet {
                 continue;
             }
             const isToday = date === now.get_day_of_month(), weekend = i % 7 >= 5;
-            row.add_actor(cell(String(date), isToday ? "#ffffff" : weekend ? INK_2 : INK,
-                isToday ? `background-color: ${ACCENT}; font-weight: bold;` : ""));
+            const festival = this._festival(now.get_year(), now.get_month(), date);
+            const color = isToday ? "#ffffff" : festival && festival[1] ? HOLIDAY : weekend ? INK_2 : INK;
+            row.add_actor(day(date, color, festival, isToday));
         }
         return box;
+    }
+
+    // 農曆的 [月份 1–12, 日, 是否閏月]，算不出來時是 null
+    _lunarDate(year, month, day) {
+        try {
+            const parts = {};
+            for (const part of new Intl.DateTimeFormat("zh-TW-u-ca-chinese", { month: "long", day: "numeric" }).formatToParts(new Date(year, month - 1, day, 12)))
+                parts[part.type] = part.value;
+            const leap = parts.month.startsWith("閏");
+            const index = LUNAR_MONTHS.indexOf(leap ? parts.month.slice(1) : parts.month);
+            return index < 0 ? null : [index + 1, Number(parts.day), leap];
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // 二十四節氣在某年的日期
+    _termDay(year, term) {
+        const y = year % 100, [, month, c] = TERMS.find(item => item[0] === term);
+        return Math.floor(y * 0.2422 + c) - Math.floor((month <= 2 ? y - 1 : y) / 4);
+    }
+
+    // 這一天的節日 [名稱, 是否放假]，沒有就是 null。放假的優先
+    _festival(year, month, day) {
+        const found = [];
+        if (SOLAR_DAYS[`${month}-${day}`]) found.push(SOLAR_DAYS[`${month}-${day}`]);
+        if (month === 4 && day === this._termDay(year, "清明")) found.push(["清明", true]);
+        if (month === 12 && day === this._termDay(year, "冬至")) found.push(["冬至", false]);
+        // 母親節：五月第二個星期日
+        if (month === 5 && GLib.DateTime.new_local(year, 5, day, 0, 0, 0).get_day_of_week() === 7 && day > 7 && day <= 14) found.push(["母親節", false]);
+        const newYear = NEW_YEAR[year];
+        if (newYear) {
+            const start = GLib.DateTime.new_local(year, newYear[0], newYear[1], 12, 0, 0);
+            const offset = Math.round(GLib.DateTime.new_local(year, month, day, 12, 0, 0).difference(start) / 86400e6);
+            const spring = { [-1]: ["除夕", true], 0: ["春節", true], 1: ["初二", true], 2: ["初三", true], 14: ["元宵", false] }[offset];
+            if (spring) found.push(spring);
+        }
+        const lunar = this._lunarDate(year, month, day);
+        if (lunar && !lunar[2] && !(newYear && lunar[0] === 1 && lunar[1] <= 15) && !(newYear && lunar[0] === 12)) {
+            if (LUNAR_FESTIVALS[`${lunar[0]}-${lunar[1]}`]) found.push(LUNAR_FESTIVALS[`${lunar[0]}-${lunar[1]}`]);
+            // 除夕：明天是正月初一
+            const next = GLib.DateTime.new_local(year, month, day, 12, 0, 0).add_days(1);
+            const tomorrow = lunar[0] === 12 && this._lunarDate(next.get_year(), next.get_month(), next.get_day_of_month());
+            if (tomorrow && tomorrow[0] === 1 && tomorrow[1] === 1) found.push(["除夕", true]);
+        }
+        return found.find(item => item[1]) || found[0] || null;
+    }
+
+    // 今天是冬至；或 下個節日：冬至 12月22日（明天）
+    _nextFestival(now) {
+        for (let i = 0; i <= 120; i++) {
+            const date = GLib.DateTime.new_local(now.get_year(), now.get_month(), now.get_day_of_month(), 12, 0, 0).add_days(i);
+            const festival = this._festival(date.get_year(), date.get_month(), date.get_day_of_month());
+            if (!festival) continue;
+            const name = festival[0] === "和平" ? "和平紀念日" : festival[0] === "光復" ? "光復節" : festival[0] === "國慶" ? "國慶日" : festival[0];
+            if (i === 0) return `今天是${name}` + (festival[1] ? "（放假）" : "");
+            const when = i === 1 ? "明天" : `${i} 天後`;
+            return `下個節日：${name} ${date.get_month()}月${date.get_day_of_month()}日（${when}）`;
+        }
+        return " ";
     }
 
     // 農曆冬月十三 · 丙午馬年
