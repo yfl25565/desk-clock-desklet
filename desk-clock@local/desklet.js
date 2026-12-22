@@ -737,6 +737,10 @@ class DeskClock extends Desklet.Desklet {
         this._backdrop.show();
         this._backdrop.set({ opacity: opening ? 0 : 255, scale_y: opening ? this._short : 1 });
         this._ease(this._backdrop, { opacity: opening ? 255 : 0, scale_y: opening ? 1 : this._short });
+        // 放大頁只畫在底色範圍內，底色還沒長到的地方不會先冒出元件
+        const clip = () => this._detail.set_clip(-DETAIL_WIDTH, 0, DETAIL_WIDTH * 3, this._backdrop.height * this._backdrop.scale_y);     // 只切下緣，變形中的文字可以超出左右
+        clip();
+        this._clipId = this._backdrop.connect("notify::scale-y", clip);
         // 小卡片自己的背景也一起淡出淡入
         this._smallBg.show();
         this._smallBg.set_scale(this._zoom, this._zoom);
@@ -770,6 +774,9 @@ class DeskClock extends Desklet.Desklet {
         if (!this._moving) return;
         this._moving.stop();
         this._moving = null;
+        if (this._clipId) this._backdrop.disconnect(this._clipId);
+        this._clipId = 0;
+        this._detail.remove_clip();
         Meta.enable_unredirect_for_display(global.display);
         global.end_work();
     }
@@ -796,11 +803,12 @@ class DeskClock extends Desklet.Desklet {
         const walk = actor => {
             if (!actor.visible) return;
             const isText = actor instanceof St.Label;
-            if (!actor._motion && !isText) {
+            // 有底色或框線的方塊（今天那格、選到的日子、事項上面的分隔線）要整塊一起淡入淡出，不然會留在畫面上
+            if (!actor._motion && !isText && !this._painted(actor)) {
                 actor.get_children().forEach(walk);
                 return;
             }
-            const { kind, key } = actor._motion || { kind: "text", key: null };
+            const { kind, key } = actor._motion || { kind: isText ? "text" : "box", key: null };
             const { x1, y1, x2, y2 } = actor.get_allocation_box(), width = x2 - x1, height = y2 - y1;
             if (!width || !height) return;
             const corner = (x, y) => actor.apply_relative_transform_to_point(this._stack, new Graphene.Point3D({ x, y, z: 0 }));
@@ -811,6 +819,14 @@ class DeskClock extends Desklet.Desklet {
         };
         walk(page);
         return parts;
+    }
+
+    _painted(actor) {
+        if (!(actor instanceof St.Widget) || actor === this._detail || actor === this._card) return false;
+        const node = actor.get_theme_node();
+        if (node.get_background_color().alpha > 0) return true;
+        return [St.Side.TOP, St.Side.RIGHT, St.Side.BOTTOM, St.Side.LEFT]
+            .some(side => node.get_border_width(side) > 0 && node.get_border_color(side).alpha > 0);
     }
 
     // 讓新頁的元件從舊頁相對應的位置出發，其他的由上往下依序淡入
