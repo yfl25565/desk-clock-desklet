@@ -29,6 +29,8 @@ const LINE = "#383838";
 const ACCENT = "#338ced";
 const CELL = 34;            // 月曆一格
 const BAR_HEIGHT = 6;
+const EVENTS_PATH = GLib.build_filenamev([GLib.get_user_data_dir(), "desk-clock", "events.json"]);   // 所有時鐘共用
+const IDLE_STOP = 120;      // 寫事項時會獨佔鍵盤滑鼠，閒置太久就結束，才不會擋住螢幕鎖定
 // 世界時間：[名稱, 時區]
 const WORLD = [["東京", "Asia/Tokyo"], ["倫敦", "Europe/London"], ["紐約", "America/New_York"], ["洛杉磯", "America/Los_Angeles"]];
 // 二十四節氣：[名稱, 月份, 21 世紀的 C 值]。日期 = floor(Y × 0.2422 + C) − floor(L / 4)，
@@ -193,7 +195,8 @@ class DeskClock extends Desklet.Desklet {
 
     on_desklet_clicked(event) {
         if (event.get_button() !== 1 || this._moving) return;
-        if (this._expanded) this._collapse();
+        if (this._editing) this._stopEditing(true);
+        else if (this._expanded) this._collapse();
         else this._expand();
     }
 
@@ -202,6 +205,7 @@ class DeskClock extends Desklet.Desklet {
     }
 
     _buildDetail() {
+        this._stopEditing(true);        // 換日重畫時正在寫的事項先存起來
         this._detail.destroy_all_children();
         const now = GLib.DateTime.new_now_local();
         this._detailDay = now.format("%Y-%m-%d");
@@ -217,12 +221,14 @@ class DeskClock extends Desklet.Desklet {
         facts.add_actor(this._label(this._lunar(now), 13, INK_2));
         facts.add_actor(this._label(this._yearFacts(now), 13, INK_2));
         facts.add_actor(this._label(this._nextTerm(now), 13, INK_2));
-        facts.add_actor(this._label(this._nextFestival(now), 13, FESTIVAL));
+        const festival = this._nextFestival(now);
+        if (festival !== this._nextTerm(now)) facts.add_actor(this._label(festival, 13, FESTIVAL));     // 冬至、清明兩行會一樣
         top.add_actor(facts);
         this._detail.add_actor(top);
 
         const body = new St.BoxLayout({ style: "spacing: 32px;" });
-        body.add_actor(this._calendar(now));
+        this._calendarBox = new St.BoxLayout({ vertical: true });
+        body.add_actor(this._calendarBox);
 
         // 右邊：時間過了多少、世界時間
         const side = new St.BoxLayout({ vertical: true, x_expand: true, style: "spacing: 6px;" });
@@ -245,14 +251,238 @@ class DeskClock extends Desklet.Desklet {
         this._world = WORLD.map(([name, zone]) => {
             const row = new St.BoxLayout();
             row.add_actor(this._label(name, 13));
-            const value = this._label(" ", 13);
+            const value = this._label(" ", 13, INK, "min-width: 90px; text-align: right;");     // 不給最小寬度會被擠到看不見
             row.add(value, { expand: true, x_fill: false, x_align: St.Align.END });
             side.add_actor(row);
             return { zone: GLib.TimeZone.new_identifier(zone) || GLib.TimeZone.new_utc(), value };
         });
         body.add_actor(side);
         this._detail.add_actor(body);
+        this._eventsBox = new St.BoxLayout({ vertical: true, style: `spacing: 2px; padding-top: 12px; border-top: 1px solid ${LINE};` });
+        this._detail.add_actor(this._eventsBox);
+        this._refreshCalendar();
         this._fillDetail();
+    }
+
+    // ---- 月曆翻頁和事項 ----
+
+    _dayKey(year, month, day) {
+        return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+
+    // 重畫月曆和事項；放大頁的高度會變，底色跟著調整
+    _refreshCalendar() {
+        if (!this._calendarBox) return;
+        this._calendarBox.destroy_all_children();
+        this._calendarBox.add_actor(this._calendar(GLib.DateTime.new_now_local()));
+        this._eventsBox.destroy_all_children();
+        this._fillEvents();
+        if (this._expanded && !this._moving && this._backdrop.visible) {
+            const [, , width, height] = this._detail.get_preferred_size();
+            this._backdrop.set_size(width, height);
+        }
+    }
+
+    _page(step) {
+        this._stopEditing(true);
+        const view = this._view;
+        let month = view.month + step, year = view.year;
+        if (step === 0) [year, month] = [GLib.DateTime.new_now_local().get_year(), GLib.DateTime.new_now_local().get_month()];
+        if (month < 1) [year, month] = [year - 1, 12];
+        if (month > 12) [year, month] = [year + 1, 1];
+        this._view = { year, month };
+        if (step === 0) this._selected = GLib.DateTime.new_now_local().format("%Y-%m-%d");
+        this._refreshCalendar();
+    }
+
+    _select(key) {
+        this._stopEditing(true);
+        this._selected = key;
+        this._refreshCalendar();
+    }
+
+    _button(child, style, callback) {
+        const button = new St.Button({ child, style, reactive: true, can_focus: false, track_hover: true });
+        // 等這次點擊處理完再重畫，按鈕不會在自己的事件裡被刪掉
+        button.connect("clicked", () => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            callback();
+            return GLib.SOURCE_REMOVE;
+        }));
+        return button;
+    }
+
+    _loadEvents() {
+        this._events = {};
+        try {
+            if (!GLib.file_test(EVENTS_PATH, GLib.FileTest.EXISTS)) return;
+            const [, bytes] = GLib.file_get_contents(EVENTS_PATH);
+            const data = JSON.parse(new TextDecoder().decode(bytes));
+            for (const [key, items] of Object.entries(data))
+                if (/^\d{4}-\d{2}-\d{2}$/.test(key) && Array.isArray(items)) {
+                    const texts = items.filter(text => typeof text === "string" && text.trim());
+                    if (texts.length) this._events[key] = texts;
+                }
+        } catch (e) {
+            global.logError(e);
+            this._eventsBroken = true;      // 讀不到就不存，不要蓋掉原本的內容
+        }
+    }
+
+    _saveEvents() {
+        if (this._eventsBroken) {
+            Main.notify("桌面時鐘", "事項檔讀不到，這次的改動沒有存。");
+            return;
+        }
+        const data = {};
+        for (const key of Object.keys(this._events).sort()) if (this._events[key].length) data[key] = this._events[key];
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(EVENTS_PATH), 0o700);
+            GLib.file_set_contents(EVENTS_PATH, JSON.stringify(data, null, 2));
+        } catch (e) {
+            global.logError(e);
+            Main.notify("桌面時鐘", "事項存檔失敗：" + e.message);
+        }
+    }
+
+    // 選到的那天：標題、事項列表、新增
+    _fillEvents() {
+        const box = this._eventsBox, key = this._selected;
+        const [year, month, day] = key.split("-").map(Number);
+        const date = GLib.DateTime.new_local(year, month, day, 12, 0, 0);
+        const festival = this._festival(year, month, day);
+        const head = new St.BoxLayout({ style: "padding-bottom: 4px;" });
+        const today = GLib.DateTime.new_now_local();
+        const diff = Math.round(date.difference(GLib.DateTime.new_local(today.get_year(), today.get_month(), today.get_day_of_month(), 12, 0, 0)) / 86400e6);
+        const when = diff === 0 ? "今天" : diff === 1 ? "明天" : diff === -1 ? "昨天" : diff > 0 ? `${diff} 天後` : `${-diff} 天前`;
+        head.add_actor(this._label(`${year === today.get_year() ? "" : year + "年"}${month}月${day}日 星期${WEEKDAYS[date.get_day_of_week() - 1]}`, 13, INK, "font-weight: bold;"));
+        head.add_actor(this._label(`  ${when}` + (festival ? ` · ${festival[0]}` : ""), 13, festival ? (festival[1] ? HOLIDAY : FESTIVAL) : INK_2));
+        const add = this._button(this._label("＋ 新增事項", 12, ACCENT), "padding: 2px 8px; border-radius: 6px;", () => this._startEditing(key, -1));
+        head.add(add, { expand: true, x_fill: false, x_align: St.Align.END });
+        box.add_actor(head);
+
+        const items = this._events[key] || [];
+        const editing = this._editing && this._editing.key === key ? this._editing.index : null;
+        items.forEach((text, index) => box.add_actor(index === editing ? this._editRow(text) : this._eventRow(key, index, text)));
+        if (editing === -1) box.add_actor(this._editRow(""));
+        else if (!items.length) box.add_actor(this._label("沒有事項，按「新增事項」寫一筆", 13, INK_2, "padding: 4px 0;"));
+    }
+
+    _eventRow(key, index, text) {
+        const row = new St.BoxLayout();
+        const label = new St.Label({ text: "• " + text, style: `font-size: 13px; color: ${INK};` });
+        label.clutter_text.line_wrap = true;
+        label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        // 點文字改內容，清空就刪掉
+        const edit = this._button(label, "padding: 3px 6px; border-radius: 6px; text-align: left;", () => this._startEditing(key, index));
+        edit.x_align = St.Align.START;     // St.Button 的 x_align 是對齊內容用的
+        row.add(edit, { expand: true, x_fill: true });
+        const remove = this._button(this._label("×", 15, INK_2), "padding: 0 8px; border-radius: 6px;", () => {
+            this._stopEditing(true);
+            this._events[key].splice(index, 1);
+            if (!this._events[key].length) delete this._events[key];
+            this._saveEvents();
+            this._refreshCalendar();
+        });
+        row.add(remove, { x_fill: false, y_fill: false, y_align: St.Align.MIDDLE });
+        return row;
+    }
+
+    _editRow(text) {
+        const entry = new St.Entry({ text, hint_text: "寫下事項，Enter 存、Esc 取消", can_focus: true,
+            style: `font-size: 13px; color: ${INK}; padding: 3px 6px; border-radius: 6px; border: 1px solid ${ACCENT}; background-color: rgba(255,255,255,0.04); selected-color: #ffffff; selection-background-color: ${ACCENT};` });
+        if (entry.hint_actor) entry.hint_actor.style = `color: ${INK_2};`;
+        const clutterText = entry.clutter_text;
+        clutterText.activatable = true;
+        clutterText.connect("activate", () => this._later(() => this._stopEditing(true)));
+        clutterText.connect("key-press-event", (actor, event) => {
+            this._restartIdleTimer();
+            const composing = Main.inputMethod && Main.inputMethod._preeditStr;     // 選字途中的 Esc 留給輸入法
+            if (event.get_key_symbol() !== Clutter.KEY_Escape || composing) return Clutter.EVENT_PROPAGATE;
+            this._later(() => this._stopEditing(false));
+            return Clutter.EVENT_STOP;
+        });
+        this._editEntry = entry;
+        return entry;
+    }
+
+    _later(callback) {
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // index 是 -1 時是新事項
+    _startEditing(key, index) {
+        this._stopEditing(true);
+        if (!this._eventsBox || !Main.pushModal(this.actor)) return;
+        this._editing = { key, index };
+        this._selected = key;
+        this._draggable.inhibit = true;     // 拖曳要用來選取文字
+        this._capturedId = global.stage.connect("captured-event", (stage, event) => this._onCaptured(event));
+        this._refreshCalendar();
+        if (!this._editEntry) {             // 理論上不會發生；放掉輸入，不要卡住整個桌面
+            this._stopEditing(false);
+            return;
+        }
+        const text = this._editEntry.clutter_text;
+        text.grab_key_focus();
+        text.set_cursor_position(-1);
+        text.set_selection_bound(-1);
+        this._restartIdleTimer();
+    }
+
+    // save 是 false 時（按 Esc）不存
+    _stopEditing(save) {
+        const editing = this._editing;
+        if (!editing) return;
+        this._editing = null;
+        this._clearIdleTimer();
+        global.stage.disconnect(this._capturedId);
+        this._capturedId = 0;
+        Main.popModal(this.actor);
+        this._draggable.inhibit = global.settings.get_boolean("lock-desklets");
+        const value = this._editEntry ? this._editEntry.get_text().replace(/\s+/g, " ").trim() : "";
+        this._editEntry = null;
+        if (save) {
+            const items = this._events[editing.key] || [];
+            if (editing.index === -1) {
+                if (value) items.push(value);
+            } else if (value) items[editing.index] = value;
+            else items.splice(editing.index, 1);
+            if (items.length) this._events[editing.key] = items;
+            else delete this._events[editing.key];
+            this._saveEvents();
+        }
+        if (this._calendarBox) this._refreshCalendar();
+    }
+
+    // 寫事項時點到組件外面就結束（會存）
+    _onCaptured(event) {
+        const type = event.type();
+        if (type !== Clutter.EventType.BUTTON_PRESS && type !== Clutter.EventType.BUTTON_RELEASE) return Clutter.EVENT_PROPAGATE;
+        this._restartIdleTimer();
+        const [x, y] = event.get_coords();
+        const [left, top] = this.actor.get_transformed_position();
+        const [w, h] = this.actor.get_transformed_size();
+        if (x >= left && x < left + w && y >= top && y < top + h)
+            return event.get_button() === 3 ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;   // 右鍵選單會和這裡搶輸入
+        if (type === Clutter.EventType.BUTTON_PRESS) this._stopEditing(true);
+        return Clutter.EVENT_STOP;
+    }
+
+    _restartIdleTimer() {
+        this._clearIdleTimer();
+        this._idleTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, IDLE_STOP, () => {
+            this._idleTimer = 0;
+            this._stopEditing(true);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _clearIdleTimer() {
+        if (this._idleTimer) GLib.source_remove(this._idleTimer);
+        this._idleTimer = 0;
     }
 
     // 每秒更新的部分
@@ -287,29 +517,45 @@ class DeskClock extends Desklet.Desklet {
 
     _calendar(now) {
         const box = new St.BoxLayout({ vertical: true, style: "spacing: 2px;" });
-        box.add_actor(this._label(now.format("%Y年%-m月"), 13, INK_2, "padding-bottom: 4px;"));
+        const { year, month } = this._view;
+        const isThisMonth = year === now.get_year() && month === now.get_month();
+        // 標題列：‹ 2026年12月 回到今天 ›
+        const title = new St.BoxLayout({ style: "padding-bottom: 4px;" });
+        const arrow = (text, step) => this._button(this._label(text, 18, INK_2), "padding: 0 10px; border-radius: 6px;", () => this._page(step));
+        title.add(arrow("‹", -1), { x_fill: false, y_fill: false, y_align: St.Align.MIDDLE });
+        title.add(this._label(`${year}年${month}月`, 13, isThisMonth ? INK_2 : INK, "padding: 0 4px;"), { y_fill: false, y_align: St.Align.MIDDLE });
+        const back = this._button(this._label("回到今天", 11, ACCENT), "padding: 1px 6px; border-radius: 6px;", () => this._page(0));
+        back.opacity = isThisMonth ? 0 : 255;       // 佔著位置，標題才不會左右跳
+        back.reactive = !isThisMonth;
+        title.add(back, { expand: true, x_fill: false, x_align: St.Align.MIDDLE, y_fill: false, y_align: St.Align.MIDDLE });
+        title.add(arrow("›", 1), { x_fill: false, y_fill: false, y_align: St.Align.MIDDLE });
+        box.add_actor(title);
         const cell = (text, color, extra = "") => new St.Label({
             text, x_align: Clutter.ActorAlign.CENTER,
             style: `width: ${CELL}px; height: ${CELL - 8}px; font-size: 13px; color: ${color}; text-align: center; padding-top: 6px; border-radius: ${CELL / 2}px; ${extra}`,
         });
         // 日期下面一行小字標節日
-        const day = (date, color, festival, today) => {
-            const box = new St.BoxLayout({
-                vertical: true,
-                style: `width: ${CELL}px; height: ${CELL + 6}px; border-radius: 8px; padding-top: 4px;` + (today ? `background-color: ${ACCENT};` : ""),
-            });
+        // 有事項的日子在節日那行標一個點；選到的那天加框
+        const day = (date, color, festival, today, key) => {
+            const box = new St.BoxLayout({ vertical: true });
             box.add(new St.Label({ text: String(date), style: `font-size: 13px; color: ${color}; text-align: center;` + (today ? "font-weight: bold;" : "") }), { x_fill: true });
+            const events = (this._events[key] || []).length;
+            const mark = festival ? festival[0] : events ? "●" : "";
             box.add(new St.Label({
-                text: festival ? festival[0] : "",
-                style: `font-size: 9px; text-align: center; color: ${today ? "#ffffff" : festival && festival[1] ? HOLIDAY : FESTIVAL};`,
+                text: mark,
+                style: `font-size: ${festival ? 9 : 6}px; text-align: center; color: ${today ? "#ffffff" : festival ? (festival[1] ? HOLIDAY : FESTIVAL) : ACCENT};` + (festival ? "" : "padding-top: 2px;"),
             }), { x_fill: true });
-            return box;
+            const selected = key === this._selected;
+            const style = `width: ${CELL - 2}px; height: ${CELL + 4}px; border-radius: 8px; padding-top: 4px;` +
+                `border: 1px solid ${selected ? (today ? "#ffffff" : ACCENT) : "transparent"};` +
+                (today ? `background-color: ${ACCENT};` : events && festival ? "background-color: rgba(51,140,237,0.18);" : "");
+            return this._button(box, style, () => this._select(key));
         };
         const head = new St.BoxLayout();
         for (const name of WEEKDAYS) head.add_actor(cell(name, INK_2));
         box.add_actor(head);
-        const first = GLib.DateTime.new_local(now.get_year(), now.get_month(), 1, 0, 0, 0);
-        const days = GLib.Date.get_days_in_month(now.get_month(), now.get_year());
+        const first = GLib.DateTime.new_local(year, month, 1, 0, 0, 0);
+        const days = GLib.Date.get_days_in_month(month, year);
         let row = null;
         for (let i = 0, offset = first.get_day_of_week() - 1; i < offset + days; i++) {
             if (i % 7 === 0) {
@@ -321,10 +567,10 @@ class DeskClock extends Desklet.Desklet {
                 row.add_actor(cell("", INK));
                 continue;
             }
-            const isToday = date === now.get_day_of_month(), weekend = i % 7 >= 5;
-            const festival = this._festival(now.get_year(), now.get_month(), date);
+            const isToday = isThisMonth && date === now.get_day_of_month(), weekend = i % 7 >= 5;
+            const festival = this._festival(year, month, date);
             const color = isToday ? "#ffffff" : festival && festival[1] ? HOLIDAY : weekend ? INK_2 : INK;
-            row.add_actor(day(date, color, festival, isToday));
+            row.add_actor(day(date, color, festival, isToday, this._dayKey(year, month, date)));
         }
         return box;
     }
@@ -437,6 +683,10 @@ class DeskClock extends Desklet.Desklet {
     _expand() {
         const [smallW, smallH] = this._card.get_size();
         this._expanded = true;
+        const now = GLib.DateTime.new_now_local();
+        this._view = { year: now.get_year(), month: now.get_month() };
+        this._selected = now.format("%Y-%m-%d");
+        this._loadEvents();
         this._detail.show();        // 要先顯示，內容的大小才量得準
         this._buildDetail();
         this._apply();              // 換成每秒更新
@@ -461,6 +711,7 @@ class DeskClock extends Desklet.Desklet {
     }
 
     _collapse() {
+        this._stopEditing(true);
         this._card.show();
         const home = this._home && this.actor.x === this._home.to[0] && this.actor.y === this._home.to[1] ? this._home.from : [this.actor.x, this.actor.y];
         const scale = 1 / this._zoom;
@@ -468,6 +719,7 @@ class DeskClock extends Desklet.Desklet {
             this._expanded = false;
             this._detail.hide();
             this._detail.destroy_all_children();
+            this._calendarBox = this._eventsBox = null;
             this._backdrop.hide();
             this.actor.set_position(...home);
             this._home = null;
@@ -605,6 +857,7 @@ class DeskClock extends Desklet.Desklet {
     }
 
     on_desklet_removed() {
+        this._stopEditing(true);
         this._stopMotion();
         if (this._home) this.actor.set_position(...this._home.from);
         if (this._clockId) this._clock.disconnect(this._clockId);
